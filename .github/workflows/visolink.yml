@@ -1,0 +1,130 @@
+name: VisoLink stable
+on:
+  schedule:
+    - cron: '17 21 * * *'
+  workflow_dispatch:
+  push:
+    branches: [visolink]
+
+permissions:
+  contents: read
+concurrency:
+  group: visolink-stable
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.repository == 'VisoTC/sing-box' && github.ref == 'refs/heads/visolink'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      commit: ${{ steps.plan.outputs.commit }}
+      tree: ${{ steps.plan.outputs.tree }}
+      merge: ${{ steps.plan.outputs.merge }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api repos/SagerNet/sing-box/releases/latest --jq 'select(.draft == false and .prerelease == false) | .tag_name')
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git fetch --no-tags https://github.com/SagerNet/sing-box.git "refs/tags/$tag"
+          commit=$(git rev-parse 'FETCH_HEAD^{commit}')
+          echo "Upstream $tag ($commit)" >> "$GITHUB_STEP_SUMMARY"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "$commit" HEAD; then
+            echo "Already merged" >> "$GITHUB_STEP_SUMMARY"
+            if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then exit 0; fi
+          else
+            echo "merge=yes" >> "$GITHUB_OUTPUT"
+            bash .github/visolink-merge.sh "$tag" "$commit"
+          fi
+          echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.tree != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, os: linux, arch: amd64, cgo: 0 }
+          - { runner: ubuntu-latest, os: linux, arch: arm64, cgo: 0 }
+          - { runner: ubuntu-latest, os: windows, arch: amd64, cgo: 0 }
+          - { runner: macos-latest, os: darwin, arch: arm64, cgo: 1 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      COMMIT: ${{ needs.plan.outputs.commit }}
+      TREE: ${{ needs.plan.outputs.tree }}
+      TARGET: ${{ matrix.os }}-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - if: needs.plan.outputs.merge == 'yes'
+        run: bash .github/visolink-merge.sh "$TAG" "$COMMIT"
+      - run: test "$(git write-tree)" = "$TREE"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Test Fallback and options
+        if: matrix.os == 'linux' && matrix.arch == 'amd64'
+        run: go test -race ./protocol/group ./option ./route ./include
+      - name: Build and package CLI
+        run: |
+          set -euo pipefail
+          version="${TAG#v}-visolink.${TREE:0:10}"
+          tags=$(cat release/DEFAULT_BUILD_TAGS_OTHERS)
+          flags=$(cat release/LDFLAGS)
+          bin=sing-box
+          if [[ "$TARGET" == windows-* ]]; then bin=sing-box.exe; fi
+          mkdir dist
+          GOOS=${{ matrix.os }} GOARCH=${{ matrix.arch }} CGO_ENABLED=${{ matrix.cgo }} \
+            go build -mod=readonly -trimpath -tags "$tags" -ldflags "-X github.com/sagernet/sing-box/constant.Version=$version $flags -s -w" -o "dist/$bin" ./cmd/sing-box
+          if [[ "$TARGET" == "$(go env GOOS)-$(go env GOARCH)" ]]; then
+            "dist/$bin" version
+            echo '{"outbounds":[{"type":"direct","tag":"local"},{"type":"fallback","tag":"auto","outbounds":["local"],"url":"http://127.0.0.1/ready"}]}' > "$RUNNER_TEMP/check.json"
+            "dist/$bin" check -c "$RUNNER_TEMP/check.json"
+          fi
+          cp LICENSE dist/
+          echo "$version $TREE" > dist/VERSION
+          cd dist
+          shasum -a 256 "$bin" > SHA256SUMS
+          tar czf "../sing-box-$version-$TARGET.tar.gz" "$bin" LICENSE VERSION SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sing-box-${{ env.TAG }}-${{ env.TARGET }}
+          path: sing-box-*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  merge:
+    needs: [plan, build]
+    if: needs.plan.outputs.merge == 'yes'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          fetch-depth: 0
+      - env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+          TREE: ${{ needs.plan.outputs.tree }}
+        run: |
+          set -euo pipefail
+          bash .github/visolink-merge.sh "$TAG" "$COMMIT"
+          test "$(git write-tree)" = "$TREE"
+          git commit -m "chore(upstream): 合并 sing-box 正式版 $TAG"
+          git push origin HEAD:refs/heads/visolink
