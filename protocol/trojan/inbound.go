@@ -41,6 +41,7 @@ type Inbound struct {
 	listener                 *listener.Listener
 	service                  *trojan.Service[identity]
 	managed                  bool
+	fixedUsers               []option.TrojanUser
 	tlsConfig                tls.ServerConfig
 	fallbackAddr             M.Socksaddr
 	fallbackAddrTLSNextProto map[string]M.Socksaddr
@@ -49,11 +50,20 @@ type Inbound struct {
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TrojanInboundOptions) (adapter.Inbound, error) {
+	if len(options.FixedUsers) > 0 && !options.Managed {
+		return nil, E.New("fixed_users requires managed")
+	}
+	for _, u := range options.FixedUsers {
+		if u.NextPassword != "" {
+			return nil, E.New("fixed_users cannot rotate")
+		}
+	}
 	inbound := &Inbound{
-		Adapter: inbound.NewAdapter(C.TypeTrojan, tag),
-		router:  router,
-		logger:  logger,
-		managed: options.Managed,
+		fixedUsers: append([]option.TrojanUser(nil), options.FixedUsers...),
+		Adapter:    inbound.NewAdapter(C.TypeTrojan, tag),
+		router:     router,
+		logger:     logger,
+		managed:    options.Managed,
 	}
 	if options.TLS != nil {
 		tlsConfig, err := tls.NewServerWithOptions(tls.ServerOptions{
@@ -287,6 +297,11 @@ func (h *Inbound) References() ([]string, []string) {
 func (h *Inbound) ReplaceUsers(users []option.TrojanUser) error {
 	if !h.managed {
 		return E.New("unmanaged trojan inbound")
+	}
+	// Publish a single validated snapshot. Fixed identities participate in
+	// duplicate checks and remain present when all devices are revoked.
+	if len(h.fixedUsers) > 0 {
+		users = append(h.fixedUsers[:len(h.fixedUsers):len(h.fixedUsers)], users...)
 	}
 	ids := make([]identity, len(users))
 	passwords := make([]string, len(users))

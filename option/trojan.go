@@ -2,8 +2,9 @@ package option
 
 type TrojanInboundOptions struct {
 	ListenOptions
-	Managed bool         `json:"managed,omitempty"`
-	Users   []TrojanUser `json:"users,omitempty"`
+	Managed    bool         `json:"managed,omitempty"`
+	FixedUsers []TrojanUser `json:"fixed_users,omitempty"`
+	Users      []TrojanUser `json:"users,omitempty"`
 	InboundTLSOptionsContainer
 	Fallback        *ServerOptions            `json:"fallback,omitempty"`
 	FallbackForALPN map[string]*ServerOptions `json:"fallback_for_alpn,omitempty"`
