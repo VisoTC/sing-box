@@ -16,3 +16,12 @@ type URLTestOutboundOptions struct {
 	IdleTimeout               badoption.Duration `json:"idle_timeout,omitempty"`
 	InterruptExistConnections bool               `json:"interrupt_exist_connections,omitempty"`
 }
+
+type FallbackOutboundOptions struct {
+	Outbounds  []string            `json:"outbounds" reference:"outbound"`
+	URL        string              `json:"url"`
+	Interval   *badoption.Duration `json:"interval,omitempty"`
+	Timeout    *badoption.Duration `json:"timeout,omitempty"`
+	Failures   *int                `json:"failure_threshold,omitempty"`
+	Recoveries *int                `json:"recovery_threshold,omitempty"`
+}

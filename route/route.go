@@ -183,6 +183,9 @@ func resolveOutbound(outbound adapter.Outbound, network string) ([]adapter.Outbo
 		}
 		outbound = group.Selected(network)
 		if outbound == nil {
+			if group.Type() == C.TypeFallback {
+				return nil, E.New("no healthy fallback candidate for ", network, ": ", group.Tag())
+			}
 			return nil, E.New(strings.ToUpper(network), " is not supported by outbound: ", group.Tag())
 		}
 		chain = append(chain, outbound)
