@@ -29,13 +29,18 @@ func RegisterInbound(registry *inbound.Registry) {
 
 var _ adapter.TCPInjectableInbound = (*Inbound)(nil)
 
+type identity struct {
+	Name  string
+	Index int
+}
+
 type Inbound struct {
 	inbound.Adapter
 	router                   adapter.ConnectionRouterEx
 	logger                   log.ContextLogger
 	listener                 *listener.Listener
-	service                  *trojan.Service[int]
-	users                    []option.TrojanUser
+	service                  *trojan.Service[identity]
+	managed                  bool
 	tlsConfig                tls.ServerConfig
 	fallbackAddr             M.Socksaddr
 	fallbackAddrTLSNextProto map[string]M.Socksaddr
@@ -48,7 +53,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		Adapter: inbound.NewAdapter(C.TypeTrojan, tag),
 		router:  router,
 		logger:  logger,
-		users:   options.Users,
+		managed: options.Managed,
 	}
 	if options.TLS != nil {
 		tlsConfig, err := tls.NewServerWithOptions(tls.ServerOptions{
@@ -90,12 +95,22 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		}
 		fallbackHandler = adapter.NewUpstreamContextHandler(inbound.fallbackConnection, nil)
 	}
-	service := trojan.NewService[int](adapter.NewUpstreamContextHandler(inbound.newConnection, inbound.newPacketConnection), fallbackHandler, logger)
-	err := service.UpdateUsers(common.MapIndexed(options.Users, func(index int, it option.TrojanUser) int {
-		return index
-	}), common.Map(options.Users, func(it option.TrojanUser) string {
-		return it.Password
-	}))
+	service := trojan.NewService[identity](adapter.NewUpstreamContextHandler(inbound.newConnection, inbound.newPacketConnection), fallbackHandler, logger)
+	inbound.service = service
+	var err error
+	if options.Managed {
+		err = inbound.ReplaceUsers(options.Users)
+	} else {
+		for _, u := range options.Users {
+			if u.NextPassword != "" {
+				return nil, E.New("next_password requires managed")
+			}
+		}
+		err = service.UpdateUsers(
+			common.MapIndexed(options.Users, func(i int, u option.TrojanUser) identity { return identity{u.Name, i} }),
+			common.Map(options.Users, func(u option.TrojanUser) string { return u.Password }),
+		)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -109,7 +124,6 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if err != nil {
 		return nil, err
 	}
-	inbound.service = service
 	inbound.listener = listener.New(listener.Options{
 		Context:           ctx,
 		Logger:            logger,
@@ -188,14 +202,14 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
-	userIndex, loaded := auth.UserFromContext[int](ctx)
+	id, loaded := auth.UserFromContext[identity](ctx)
 	if !loaded {
 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
 		return
 	}
-	user := h.users[userIndex].Name
+	user := id.Name
 	if user == "" {
-		user = F.ToString(userIndex)
+		user = F.ToString(id.Index)
 	} else {
 		metadata.User = user
 	}
@@ -206,14 +220,14 @@ func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata ada
 func (h *Inbound) newPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
-	userIndex, loaded := auth.UserFromContext[int](ctx)
+	id, loaded := auth.UserFromContext[identity](ctx)
 	if !loaded {
 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
 		return
 	}
-	user := h.users[userIndex].Name
+	user := id.Name
 	if user == "" {
-		user = F.ToString(userIndex)
+		user = F.ToString(id.Index)
 	} else {
 		metadata.User = user
 	}
@@ -267,4 +281,22 @@ func (h *inboundTransportHandler) NewConnectionEx(ctx context.Context, conn net.
 
 func (h *Inbound) References() ([]string, []string) {
 	return h.references, nil
+}
+
+// ReplaceUsers updates only explicitly managed inbounds.
+func (h *Inbound) ReplaceUsers(users []option.TrojanUser) error {
+	if !h.managed {
+		return E.New("unmanaged trojan inbound")
+	}
+	ids := make([]identity, len(users))
+	passwords := make([]string, len(users))
+	pending := make([]string, len(users))
+	for i, u := range users {
+		if u.Name == "" {
+			return E.New("missing user name")
+		}
+		ids[i] = identity{Name: u.Name}
+		passwords[i], pending[i] = u.Password, u.NextPassword
+	}
+	return h.service.ReplaceManaged(ids, passwords, pending)
 }

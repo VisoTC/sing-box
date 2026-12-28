@@ -86,6 +86,7 @@ func (c connectionObject) MarshalJSON() ([]byte, error) {
 		"id": c.ID,
 		"metadata": map[string]any{
 			"network":         c.Metadata.Network,
+			"inboundUser":     c.Metadata.User,
 			"type":            inbound,
 			"sourceIP":        c.Metadata.Source.Addr,
 			"destinationIP":   c.Metadata.Destination.Addr,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"net"
+	"sync"
 
 	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/buf"
@@ -21,7 +22,8 @@ type Handler interface {
 }
 
 type Service[K comparable] struct {
-	users           map[K][56]byte
+	mu              sync.Mutex
+	sessions        map[*managedConn[K]]K
 	keys            map[[56]byte]K
 	handler         Handler
 	fallbackHandler N.TCPConnectionHandlerEx
@@ -30,7 +32,6 @@ type Service[K comparable] struct {
 
 func NewService[K comparable](handler Handler, fallbackHandler N.TCPConnectionHandlerEx, logger logger.ContextLogger) *Service[K] {
 	return &Service[K]{
-		users:           make(map[K][56]byte),
 		keys:            make(map[[56]byte]K),
 		handler:         handler,
 		fallbackHandler: fallbackHandler,
@@ -41,7 +42,7 @@ func NewService[K comparable](handler Handler, fallbackHandler N.TCPConnectionHa
 var ErrUserExists = E.New("user already exists")
 
 func (s *Service[K]) UpdateUsers(userList []K, passwordList []string) error {
-	users := make(map[K][56]byte)
+	users := make(map[K]struct{})
 	keys := make(map[[56]byte]K)
 	for i, user := range userList {
 		if _, loaded := users[user]; loaded {
@@ -51,15 +52,84 @@ func (s *Service[K]) UpdateUsers(userList []K, passwordList []string) error {
 		if oldUser, loaded := keys[key]; loaded {
 			return E.Extend(ErrUserExists, "password used by ", oldUser)
 		}
-		users[user] = key
+		users[user] = struct{}{}
 		keys[key] = user
 	}
-	s.users = users
-	s.keys = keys
+	s.replace(keys, users, false)
 	return nil
 }
 
-func (s *Service[K]) NewConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
+// ReplaceManaged publishes both generations together. Entries are keyed by
+// stable identity so deleting a user closes only that user's outer sockets.
+func (s *Service[K]) ReplaceManaged(ids []K, passwords, pending []string) error {
+	if len(ids) != len(passwords) || len(ids) != len(pending) {
+		return E.New("invalid credential set")
+	}
+	users := make(map[K]struct{}, len(ids))
+	keys := make(map[[56]byte]K, len(ids))
+	for i, id := range ids {
+		if _, exists := users[id]; exists || passwords[i] == "" {
+			return ErrUserExists
+		}
+		for _, password := range []string{passwords[i], pending[i]} {
+			if password == "" {
+				continue
+			}
+			key := Key(password)
+			if _, exists := keys[key]; exists {
+				return ErrUserExists
+			}
+			keys[key] = id
+			users[id] = struct{}{}
+		}
+	}
+	s.replace(keys, users, true)
+	return nil
+}
+
+func (s *Service[K]) replace(keys map[[56]byte]K, users map[K]struct{}, managed bool) {
+	var revoked []*managedConn[K]
+	s.mu.Lock()
+	if managed && s.sessions == nil {
+		s.sessions = make(map[*managedConn[K]]K)
+	}
+	s.keys = keys
+	for conn, user := range s.sessions {
+		if _, ok := users[user]; !ok {
+			revoked = append(revoked, conn)
+		}
+	}
+	s.mu.Unlock()
+	for _, conn := range revoked {
+		_ = conn.Close()
+	}
+}
+
+type managedConn[K comparable] struct {
+	net.Conn
+	owner *Service[K]
+}
+
+func (c *managedConn[K]) Close() error {
+	c.owner.mu.Lock()
+	delete(c.owner.sessions, c)
+	c.owner.mu.Unlock()
+	return c.Conn.Close()
+}
+
+func (s *Service[K]) authenticate(key [56]byte, conn net.Conn) (K, bool, net.Conn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user, ok := s.keys[key]
+	if ok && s.sessions != nil {
+		tracked := &managedConn[K]{Conn: conn, owner: s}
+		s.sessions[tracked] = user
+		conn = tracked
+	}
+	return user, ok, conn
+}
+
+func (s *Service[K]) NewConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, onClose N.CloseHandlerFunc) (result error) {
 	var key [KeyLength]byte
 	n, err := conn.Read(key[:])
 	if err != nil {
@@ -68,7 +138,15 @@ func (s *Service[K]) NewConnection(ctx context.Context, conn net.Conn, source M.
 		return s.fallback(ctx, conn, source, key[:n], E.New("bad request size"), onClose)
 	}
 
-	if user, loaded := s.keys[key]; loaded {
+	user, loaded, conn := s.authenticate(key, conn)
+	if loaded {
+		if tracked, ok := conn.(*managedConn[K]); ok {
+			defer func() {
+				if result != nil {
+					_ = tracked.Close()
+				}
+			}()
+		}
 		ctx = auth.ContextWithUser(ctx, user)
 	} else {
 		return s.fallback(ctx, conn, source, key[:], E.New("bad request"), onClose)
