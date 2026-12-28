@@ -14,6 +14,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -49,6 +50,9 @@ type Fallback struct {
 	failures, recoveries int
 	mu                   sync.RWMutex
 	status               FallbackStatus
+	initialProbe         sync.Once
+	history              *urltest.HistoryStorage
+	lifecycle            context.Context
 }
 
 var _ adapter.OutboundGroup = (*Fallback)(nil)
@@ -67,6 +71,8 @@ func fallbackDefault[T any](o *T, d T) T {
 
 func NewFallback(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag string, options option.FallbackOutboundOptions) (adapter.Outbound, error) {
 	g := &Fallback{
+		history:    service.PtrFromContext[urltest.HistoryStorage](ctx),
+		lifecycle:  ctx,
 		Adapter:    outbound.NewAdapter(C.TypeFallback, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.Outbounds),
 		logger:     logger,
 		manager:    service.FromContext[adapter.OutboundManager](ctx),
@@ -109,7 +115,7 @@ func (g *Fallback) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 	case adapter.StartStateStarted:
 		ctx := scope.Context()
-		g.probe(ctx)
+		g.ensureProbed()
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -130,6 +136,13 @@ func (g *Fallback) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 }
 
 // A round is published atomically. The first reply never wins by being fastest.
+// Remote rule sets may dial through this group before StartStateStarted.
+func (g *Fallback) ensureProbed() {
+	if g.lifecycle != nil {
+		g.initialProbe.Do(func() { g.probe(g.lifecycle) })
+	}
+}
+
 func (g *Fallback) probe(ctx context.Context) {
 	results := make([]time.Duration, len(g.members))
 	var wg sync.WaitGroup
@@ -210,6 +223,9 @@ func (g *Fallback) record(results []time.Duration, now time.Time) {
 	default:
 		g.status.Reason = "failover"
 	}
+	if g.history != nil {
+		g.history.NotifyUpdated()
+	}
 	if g.logger != nil {
 		if g.status.Selected == "" {
 			g.logger.Warn("no healthy fallback candidate")
@@ -243,6 +259,7 @@ func (g *Fallback) Selected(network string) adapter.Outbound {
 }
 
 func (g *Fallback) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	g.ensureProbed()
 	out := g.Selected(N.NetworkName(network))
 	if out == nil {
 		return nil, errFallbackDown
@@ -251,6 +268,7 @@ func (g *Fallback) DialContext(ctx context.Context, network string, destination 
 }
 
 func (g *Fallback) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	g.ensureProbed()
 	out := g.Selected(N.NetworkUDP)
 	if out == nil {
 		return nil, errFallbackDown
